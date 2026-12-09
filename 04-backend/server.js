@@ -412,9 +412,72 @@ function buildMessages(b) {
   return { driverSms, emailSubject, emailBody, clientSms };
 }
 
+/* ===========================================================
+   SPAM GUARD for the public website booking endpoints.
+   Bots fill the booking form to pitch "free listings" etc. Each fake booking
+   would text a fake number and alert the driver, so they are stopped here.
+   - Honeypot + timing (website form only): the form sends `hp` (a hidden field
+     real people never see) and `elapsedMs` (time since the page loaded).
+     A filled honeypot, a missing/too-fast time, or a link in the notes is a bot:
+     answer "ok" so it does not learn to retry, but save and send nothing.
+   - Phone / address checks: answer 400 with a message the form shows the rider.
+   - Rate limit: max 5 bookings per IP per hour, answered 429.
+   The AI phone line uses /api/vapi and is not affected.
+   =========================================================== */
+const MIN_FORM_MS = 3000;
+const RATE_MAX = 5;
+const RATE_WINDOW_MS = 60 * 60 * 1000;
+const rateHits = new Map(); // ip -> [timestamps]
+
+function clientIp(req) {
+  // First X-Forwarded-For entry is the visitor (Render sits behind a proxy).
+  // It can be spoofed, which only lets a bot dodge the limit; it never merges real riders.
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+function overRateLimit(ip) {
+  const now = Date.now();
+  const recent = (rateHits.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  recent.push(now);
+  rateHits.set(ip, recent);
+  return recent.length > RATE_MAX;
+}
+function validPhone(p) {
+  let d = String(p || '').replace(/\D/g, '');
+  if (d.length === 11 && d[0] === '1') d = d.slice(1);
+  if (d.length !== 10) return false;
+  if (/^[01]/.test(d)) return false;      // US area codes never start with 0 or 1 (catches 1000000000)
+  if (/^(\d)\1+$/.test(d)) return false;  // 5555555555, 0000000000
+  return true;
+}
+function validPlace(s) {
+  s = String(s || '').trim();
+  return s.length >= 3 && /[a-z]/i.test(s); // "-" or "04/01/2027" are not addresses
+}
+// Returns { silent: reason } for bots, { status, error } for bad input, or null when clean.
+function spamCheck(req, b) {
+  if (b.hp) return { silent: 'honeypot filled' };
+  if (!(Number(b.elapsedMs) >= MIN_FORM_MS)) return { silent: 'no form timing / too fast' };
+  if (/https?:\/\/|www\./i.test(String(b.notes || ''))) return { silent: 'link in notes' };
+  if (!validPhone(b.phone)) return { status: 400, error: 'Please enter a valid 10-digit phone number so the driver can reach you.' };
+  if (!validPlace(b.pickup) || !validPlace(b.dropoff)) return { status: 400, error: 'Please enter a full pickup and drop-off address.' };
+  if (overRateLimit(clientIp(req))) return { status: 429, error: 'Too many booking requests from this connection. Please call or text (469) 949-1143.' };
+  return null;
+}
+// Sends the response for a flagged booking. Returns true when the request was handled.
+function rejectIfSpam(req, res, b) {
+  const hit = spamCheck(req, b);
+  if (!hit) return false;
+  console.warn('spam guard:', hit.silent || hit.error, '| ip', clientIp(req), '| id', b.id || '-');
+  if (hit.silent) res.json({ ok: true, id: b.id });
+  else res.status(hit.status).json({ ok: false, error: hit.error });
+  return true;
+}
+
 app.post('/api/booking', async (req, res) => {
   try {
     const b = req.body || {};
+    if (rejectIfSpam(req, res, b)) return;
     // Overbooking guard: reject if the slot is already taken (any device / phone).
     const whenISO = whenToISO(b.when);
     if (whenISO) {
@@ -450,6 +513,7 @@ app.post('/api/pay-and-book', async (req, res) => {
     const amountCents = Number(b.amountCents || 0);
     if (!squareOn()) return res.status(503).json({ ok: false, error: 'payments not configured' });
     if (!sourceId || !amountCents) return res.status(400).json({ ok: false, error: 'card and amount required' });
+    if (rejectIfSpam(req, res, b)) return; // before the card is ever held
 
     // Overbooking guard runs BEFORE the card is charged, so a taken slot never bills the rider.
     const whenISO = whenToISO(b.when);
