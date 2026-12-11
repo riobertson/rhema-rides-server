@@ -595,7 +595,13 @@ async function handleRideRequest(raw) {
 }
 
 // Plain (non-Vapi) request shape — useful for testing.
+// Locked to the dashboard token: it saves a booking and sends real texts/email,
+// so it must not be open to the public (the website uses /api/booking, the phone line /api/vapi).
 app.post('/api/request', async (req, res) => {
+  if (!tokenOk(req)) {
+    console.warn('blocked /api/request without dashboard token | ip', clientIp(req));
+    return res.status(403).json({ ok: false, error: 'forbidden' });
+  }
   try {
     const out = await handleRideRequest(req.body || {});
     res.json({ ok: true, ...out });
